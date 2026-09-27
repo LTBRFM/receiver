@@ -104,6 +104,20 @@ const LINK_TIMEOUT_MS: u64 = 15_000;
 /// than jump.
 const PRIME_TIMEOUT_MS: u64 = 20_000;
 
+// ---- dead air -------------------------------------------------------------------
+
+/// Peak level (-60 dBFS) below which a chunk counts as digital silence.
+/// Programme never sits this low for seconds on end; the Icecast fallback
+/// file (`/offline.mp3`, pure digital silence) sits at -91 dBFS.
+const SILENCE_PEAK: f32 = 0.001;
+/// Continuous silence on an established connection that means we are no
+/// longer hearing the programme. See [`DeadAir`] for why that happens.
+const DEAD_AIR_MS: u64 = 8_000;
+/// While the station is off the air, how long each fresh connection gets to
+/// prove it carries programme. A connection made after the source is back
+/// opens on the burst, which is programme from the first frame.
+const OFF_AIR_RECHECK_MS: u64 = 4_000;
+
 #[derive(serde::Serialize, Clone)]
 struct NowPlaying {
     title: String,
@@ -257,8 +271,8 @@ fn emit_block(
 }
 
 /// A failure, classified for the display. `code` picks the short indicator
-/// text (see `stream::NetError` for the wire codes; the engine adds `device`
-/// and `decode`), `message` is the full story for a tooltip.
+/// text (see `stream::NetError` for the wire codes; the engine adds `device`,
+/// `decode` and `offair`), `message` is the full story for a tooltip.
 #[derive(Debug, Clone)]
 pub struct Fault {
     pub code: &'static str,
@@ -470,6 +484,9 @@ fn run_session(
     };
 
     let mut backoff_ms = 500u64;
+    // Set when a connection turned out to carry dead air, and held across
+    // reconnects until one delivers programme again.
+    let mut off_air = false;
     while !stop.load(Ordering::Relaxed) {
         // A switch asked for between attempts is simply where we retune to.
         if let Some(next) = switch_to.lock().unwrap().take() {
@@ -489,6 +506,7 @@ fn run_session(
             &mut out,
             app,
             switch_to,
+            &mut off_air,
         );
 
         // Any deck still alive was shut down by the loop on its way out.
@@ -514,6 +532,19 @@ fn run_session(
                 backoff_ms = 500;
                 continue;
             }
+            // Keep checking promptly: the moment the source is back, a fresh
+            // connection is the only way past the silence queued ahead of it.
+            DecodeOutcome::DeadAir => {
+                backoff_ms = 500;
+                emit_state(app, "tuning", Some("off air…"));
+                emit_fault(
+                    app,
+                    &Fault {
+                        code: "offair",
+                        message: "The station is off the air — waiting for it to return".into(),
+                    },
+                );
+            }
             DecodeOutcome::Failed(fault) => {
                 emit_state(app, "tuning", Some("reconnecting…"));
                 emit_fault(app, &fault);
@@ -536,7 +567,64 @@ enum DecodeOutcome {
     Resync,
     /// The session URL has changed and must be reconnected the hard way.
     Retune,
+    /// The connection carries silence, not programme; reconnect to find out
+    /// whether the station is back.
+    DeadAir,
     Failed(Fault),
+}
+
+/// Watches the audio being played for sustained digital silence.
+///
+/// This is what a source restart looks like from here. Icecast does not
+/// disconnect listeners when the station's source drops: it moves them to the
+/// `/offline.mp3` fallback, a silent file it loops *faster than real time*,
+/// so our pipe and every socket buffer between us and Icecast fill with
+/// silence. When the source returns Icecast moves us back, but the live audio
+/// then queues behind that backlog and, since everything downstream runs at
+/// 1x, it can take minutes to drain (measured: ~2 minutes after a 30 s
+/// outage). Nothing on the wire looks wrong — the connection is healthy and
+/// metadata keeps arriving — so the audio itself is the only signal. A fresh
+/// connection lands on the live burst with no backlog at all.
+pub struct DeadAir {
+    silent_frames: u64,
+}
+
+impl DeadAir {
+    pub fn new() -> Self {
+        DeadAir { silent_frames: 0 }
+    }
+
+    /// Account for one stereo-interleaved chunk; returns whether it was silent.
+    pub fn feed(&mut self, chunk: &[f32]) -> bool {
+        let silent = chunk.iter().all(|s| s.abs() < SILENCE_PEAK);
+        self.silent_frames = if silent {
+            self.silent_frames + (chunk.len() / 2) as u64
+        } else {
+            0
+        };
+        silent
+    }
+
+    /// True once the silence has lasted `limit_ms` of played audio.
+    pub fn expired(&self, rate: u32, limit_ms: u64) -> bool {
+        self.silent_frames * 1000 >= limit_ms * rate as u64
+    }
+
+    /// The limit for a connection: short while the station is known to be
+    /// off the air, long enough otherwise that no programme could trip it.
+    pub fn limit_ms(off_air: bool) -> u64 {
+        if off_air {
+            OFF_AIR_RECHECK_MS
+        } else {
+            DEAD_AIR_MS
+        }
+    }
+}
+
+impl Default for DeadAir {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // ---- Link: a connection before it has a decoder ----------------------------
@@ -1286,6 +1374,7 @@ fn decode_loop(
     out: &mut Output,
     app: &AppHandle,
     switch_to: &Mutex<Option<String>>,
+    off_air: &mut bool,
 ) -> DecodeOutcome {
     let mut active = match Deck::probe(link) {
         Ok(d) => d,
@@ -1307,6 +1396,7 @@ fn decode_loop(
     let mut station_sent = false;
     let mut last_sync_emit: u64 = 0;
 
+    let mut dead_air = DeadAir::new();
     let mut incoming: Option<Incoming> = None;
     let mut chunk: Vec<f32> = Vec::with_capacity(CHUNK * 2);
     let mut b_chunk: Vec<f32> = Vec::with_capacity(CHUNK * 2);
@@ -1393,11 +1483,20 @@ fn decode_loop(
 
         st.process(&chunk, 2, out, stop, attempt_stop);
 
-        if !live {
+        // While the station is off the air, silence is the fallback, not the
+        // programme: stay "tuning" until real audio arrives.
+        let silent = dead_air.feed(&chunk);
+        let programme = !silent || !*off_air;
+        if !live && programme {
             live = true;
+            *off_air = false;
             emit_state(app, "live", None);
             emit_source(app, url, "live", None, None, Some(active.rate));
             drift.first_packet(now);
+        }
+        if dead_air.expired(active.rate, DeadAir::limit_ms(*off_air)) {
+            *off_air = true;
+            break DecodeOutcome::DeadAir;
         }
 
         if let Some(kbps) = active.take_bitrate_update() {
@@ -1901,5 +2000,47 @@ mod tests {
         let reference = programme(44_100, 1, 220.0);
         let hay = programme(22_050, 1, 220.0);
         assert!(align::locate(&reference, &hay).is_none());
+    }
+
+    /// Feed `secs` of stereo audio at `level` through `d` in engine-sized
+    /// chunks; returns whether dead air was declared along the way.
+    fn feed_dead_air(d: &mut DeadAir, level: f32, secs: f64, limit_ms: u64) -> bool {
+        let chunk = vec![level; CHUNK * 2];
+        for _ in 0..(secs * 44_100.0 / CHUNK as f64).ceil() as usize {
+            d.feed(&chunk);
+            if d.expired(44_100, limit_ms) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn dead_air_fires_on_sustained_digital_silence() {
+        let mut d = DeadAir::new();
+        let limit = DeadAir::limit_ms(false);
+        // The fallback file sits at -91 dBFS.
+        let offline = 10f32.powf(-91.0 / 20.0);
+        assert!(!feed_dead_air(&mut d, offline, limit as f64 / 1000.0 - 0.1, limit));
+        assert!(feed_dead_air(&mut d, offline, 0.2, limit));
+    }
+
+    #[test]
+    fn dead_air_ignores_quiet_programme_and_resets_on_sound() {
+        let mut d = DeadAir::new();
+        let limit = DeadAir::limit_ms(false);
+        // A quiet passage (-50 dBFS) is programme, however long it lasts.
+        assert!(!feed_dead_air(&mut d, 0.003, 60.0, limit));
+        // Silence broken by sound starts counting again from zero.
+        assert!(!feed_dead_air(&mut d, 0.0, limit as f64 / 1000.0 - 0.5, limit));
+        assert!(!feed_dead_air(&mut d, 0.1, 0.1, limit));
+        assert!(!feed_dead_air(&mut d, 0.0, limit as f64 / 1000.0 - 0.5, limit));
+    }
+
+    #[test]
+    fn off_air_rechecks_sooner() {
+        assert!(DeadAir::limit_ms(true) < DeadAir::limit_ms(false));
+        let mut d = DeadAir::new();
+        assert!(feed_dead_air(&mut d, 0.0, 5.0, DeadAir::limit_ms(true)));
     }
 }

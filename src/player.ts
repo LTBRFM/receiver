@@ -86,7 +86,8 @@ export const NODJ_URL = "https://stream.ltbr.fm/live-nodj";
 
 /** A classified failure: `code` picks a short indicator text, `message` is
  *  the full story for a tooltip. Codes come from the engine: device, connect,
- *  timeout, http, dropped, network, decode. */
+ *  timeout, http, dropped, network, decode, offair (the station's source is
+ *  down and the engine is waiting for it to return). */
 export interface Fault {
   code: string;
   message: string;

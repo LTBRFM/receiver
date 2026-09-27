@@ -33,6 +33,7 @@ export function faultLabel(f: player.Fault | null): string {
     case "http": return "STREAM OFFLINE";
     case "decode": return "BAD SIGNAL";
     case "dropped": return "SIGNAL LOST";
+    case "offair": return "OFF AIR";
     default: return f ? "FAULT" : "";
   }
 }
