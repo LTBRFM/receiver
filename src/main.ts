@@ -29,7 +29,7 @@ import "./faces/amp/amp.css";
 import { cmd } from "./player.ts";
 import { setFace, savedFace, currentFace, onFaceChange, type FaceId } from "./faces.ts";
 import * as display from "./display.ts";
-import { STATION_FALLBACK, stationName, currentLine, nextLine, faultLabel } from "./display.ts";
+import { stationFallback, stationName, currentLine, nextLine, faultLabel } from "./display.ts";
 import { initVintage } from "./faces/vintage/vintage.ts";
 import "./faces/vintage/vintage.css";
 
@@ -289,7 +289,7 @@ function renderDisplay() {
     setLine(1, `${faultLabel(fault) || "FAULT"} ·`);
     setLine(2, "");
   } else {
-    setScroll(`${STATION_FALLBACK} · PRESS PLAY ·`);
+    setScroll(`${stationFallback()} · PRESS PLAY ·`);
     setLine(1, "");
     setLine(2, "");
   }
@@ -362,6 +362,41 @@ player.onNoDjChange((on, switching) => {
   btnNoDj.setAttribute("aria-pressed", String(on));
   btnNoDj.classList.toggle("pending", switching);
 });
+
+// MEMORY: one key per station, a radio group. Off air a key only decides
+// what Play opens; on air it retunes to that station, keeping the NO DJ
+// choice (each station has its own DJ / no-DJ pair of mounts).
+const memoryEl = document.getElementById("memory")!;
+const memKeys = player.STATION_ORDER.map((id, i) => {
+  const st = player.STATIONS[id];
+  const b = document.createElement("button");
+  b.className = "key key-text mem";
+  b.setAttribute("role", "radio");
+  b.dataset.station = id;
+  b.title = `${st.name} (${i + 1})`;
+  b.setAttribute("aria-label", `Memory ${i + 1}: ${st.name}`);
+  b.innerHTML = `<span class="key-led"></span>${st.label}`;
+  b.addEventListener("click", () => {
+    if (player.getStationId() === id) return;
+    player.setStation(id);
+    if (engineState === "live" || engineState === "tuning") flashLine2(`MEMORY ${i + 1} · ${st.name}`);
+  });
+  memoryEl.appendChild(b);
+  return b;
+});
+function syncMemory() {
+  const cur = player.getStationId();
+  for (const b of memKeys) {
+    const on = b.dataset.station === cur;
+    b.setAttribute("aria-checked", String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
+}
+player.onStationChange(() => {
+  syncMemory();
+  renderDisplay();
+});
+syncMemory();
 
 // EQ show/hide — audio is untouched (the DSP keeps its settings); only the
 // panel collapses, and the window re-fits to the new content height.
@@ -441,7 +476,8 @@ function setMinimized(v: boolean) {
   });
 }
 
-// Keyboard: space toggles, M mutes, E shows the EQ, D toggles No DJ — but
+// Keyboard: space toggles, M mutes, E shows the EQ, D toggles No DJ, 1/2 pick
+// a station memory (full receiver face only; mini keeps basic controls) — but
 // not on a slider. Space transport is a default-face affordance; on the
 // vintage face the power key and tuning knob own the audio lifecycle.
 document.addEventListener("keydown", (e) => {
@@ -455,6 +491,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key.toLowerCase() === "m") (btnMute as HTMLButtonElement).click();
   if (e.key.toLowerCase() === "e") (btnEq as HTMLButtonElement).click();
   if (e.key.toLowerCase() === "d") (btnNoDj as HTMLButtonElement).click();
+  // 1, 2, … press the memory keys on the receiver face
+  if (currentFace() === "default" && !minimized && /^[1-9]$/.test(e.key)) memKeys[Number(e.key) - 1]?.click();
 });
 
 // ---- frameless window: power off + drag regions ----------------------------
@@ -476,7 +514,7 @@ document.getElementById("btnPower")!.addEventListener("click", () => {
 const DRAG_REGIONS = [
   ".unit", ".face", ".brand-row", ".brand", ".strap",
   ".windows", ".window", "canvas",
-  ".transport", ".keys", ".vol", ".vol .lbl",
+  ".transport", ".keys", ".memory", ".vol", ".vol .lbl",
   ".eq", ".eq-head", ".eq-head .title", ".presets", ".bands", ".band",
   ".band .hz", ".band .db", ".rule",
   ".tx", ".screw",

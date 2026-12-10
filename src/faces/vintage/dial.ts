@@ -7,10 +7,17 @@
 // state so switching on feels like a filament warming up.
 // ---------------------------------------------------------------------------
 
+import { STATIONS, type StationId } from "../../player.ts";
+
 export const F_MIN = 87.5;
 export const F_MAX = 108.5;
-export const STATION_FREQ = 101.5;
-export const STATION_NAME = "LTBR.FM";
+/** Where each station sits on the scale. Ambient comes first: the needle
+ *  rests at 94.0 at power-on, so tuning up passes through it on the way to
+ *  LTBR.FM, with open static either side of both. */
+export const DIAL_STATIONS: { id: StationId; freq: number; name: string }[] = [
+  { id: "ambient", freq: 97.5, name: STATIONS.ambient.label },
+  { id: "ltbr", freq: 101.5, name: STATIONS.ltbr.label },
+];
 
 const PAD = 26; // horizontal glass margin before the scale starts
 
@@ -94,18 +101,20 @@ export class Dial {
     // the stereo beacon sits clear to the LEFT of the legend, with a gap
     this.beaconX = w - PAD + 8 - c.measureText("AFC  ·  STEREO").width - 12;
 
-    // station marker: amber lozenge + name above the scale
-    const sx = PAD + ((STATION_FREQ - F_MIN) / (F_MAX - F_MIN)) * (w - PAD * 2);
+    // station markers: amber lozenge + name below the scale
     c.fillStyle = "rgba(255,170,60,0.95)";
-    c.beginPath();
-    c.moveTo(sx, yRule + 4);
-    c.lineTo(sx - 4, yRule + 10);
-    c.lineTo(sx + 4, yRule + 10);
-    c.closePath();
-    c.fill();
     c.font = "800 10px 'Inter', sans-serif";
     c.textAlign = "center";
-    c.fillText(STATION_NAME, sx, yRule + 22);
+    for (const st of DIAL_STATIONS) {
+      const sx = PAD + ((st.freq - F_MIN) / (F_MAX - F_MIN)) * (w - PAD * 2);
+      c.beginPath();
+      c.moveTo(sx, yRule + 4);
+      c.lineTo(sx - 4, yRule + 10);
+      c.lineTo(sx + 4, yRule + 10);
+      c.closePath();
+      c.fill();
+      c.fillText(st.name, sx, yRule + 22);
+    }
 
     return cv;
   }

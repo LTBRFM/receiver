@@ -200,7 +200,7 @@ function titleLine(): string {
     return fault ? `${display.faultLabel(fault)} - RECONNECTING` : `${display.stationName()} - TUNING`;
   }
   if (state === "error") return `${display.faultLabel(fault) || "FAULT"} - ${fault?.message ?? ""}`.trim();
-  return `${display.STATION_FALLBACK} - PRESS PLAY`;
+  return `${display.stationFallback()} - PRESS PLAY`;
 }
 
 // ---- main display ----------------------------------------------------------------
@@ -593,6 +593,43 @@ export function initAmp() {
   $("aNoDj").setAttribute("aria-pressed", String(player.getNoDj()));
   $("aNoDjLed").classList.toggle("lit", player.getNoDj());
 
+  // -- station keys: off air they pick what Play opens, on air they retune
+  const stationKeys = player.STATION_ORDER.map((id) => {
+    const st = player.STATIONS[id];
+    const wrap = document.createElement("div");
+    wrap.className = "asidekey";
+    const b = document.createElement("button");
+    b.className = "asmall apill";
+    b.setAttribute("role", "radio");
+    b.title = st.name;
+    b.setAttribute("aria-label", st.name);
+    b.textContent = st.label;
+    b.addEventListener("click", () => {
+      if (player.getStationId() === id) return;
+      player.setStation(id);
+      if (player.getState() === "live" || player.getState() === "tuning") display.flash(st.name);
+    });
+    const led = document.createElement("span");
+    led.className = "aled";
+    wrap.append(b, led);
+    $("aStations").appendChild(wrap);
+    return { id, b, led };
+  });
+  const syncStations = () => {
+    const cur = player.getStationId();
+    const tuning = player.getState() === "tuning";
+    for (const k of stationKeys) {
+      const on = k.id === cur;
+      k.b.setAttribute("aria-pressed", String(on));
+      k.b.setAttribute("aria-checked", String(on));
+      k.led.classList.toggle("lit", on && !tuning);
+      k.led.classList.toggle("pending", on && tuning);
+    }
+  };
+  player.onStationChange(syncStations);
+  player.onState(syncStations);
+  syncStations();
+
   const ctxOnTop = $("ctxOnTop");
   $("aOnTop").addEventListener("click", () => ctxOnTop.click());
   new MutationObserver(() => {
@@ -633,7 +670,7 @@ export function initAmp() {
   // -- fascia doubles as the drag handle (see DRAG_REGIONS in main.ts)
   for (const sel of [
     "#faceAmp", ".atitle", ".agrip", ".aname", ".amain", ".arow", ".alcd", "#aDisplay",
-    ".aside", ".atransport", ".aroundkeys",
+    ".aside", ".atransport", ".aroundkeys", ".astations", ".astations .asidekey",
     ".aeqpanel", ".aeqleft", ".aeqscale", ".aeqscale span", "#aCurve", ".ashade",
     ".ashade-lcd", "#aShadeDisplay", ".amenu", ".ashade-vol",
   ]) {

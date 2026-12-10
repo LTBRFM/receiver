@@ -291,6 +291,27 @@ button.key.pending .key-led{
 }
 @keyframes keyblink{ 50%{ opacity:.15 } }
 
+/* Memory keys: a radio group of labelled keys, one per station. Same caps
+   and LED as NO DJ; the LED of the station chosen stays lit, and blinks
+   while that station is being tuned in. */
+.memory{ display:flex; align-items:center; gap:7px }
+/* With the memory keys in the row, the full face's transport runs a touch
+   tighter so the level fader stays on the same line. */
+.transport{ gap:16px }
+.vol .fader-h{ width:96px }
+button.key.mem{ padding:0 9px 0 8px; gap:6px }
+button.key.mem[aria-checked="true"]{
+  transform:translateY(1px);
+  box-shadow:
+    0 2px 5px rgba(0,0,0,.7) inset,
+    0 0 0 1px rgba(0,0,0,.5);
+  color:var(--amber);
+}
+button.key.mem[aria-checked="true"] .key-led{
+  background:var(--amber);
+  box-shadow:0 0 5px rgba(255,155,33,.85), 0 0 0 1px rgba(0,0,0,.4) inset;
+}
+
 .vol{ margin-left:auto; display:flex; align-items:center; gap:11px }
 .vol .lbl{ font-size:8px; letter-spacing:.3em; text-transform:uppercase; color:var(--concrete-dim) }
 
@@ -432,6 +453,7 @@ body.mini:not(.face-vintage) .w-scroll,
 body.mini:not(.face-vintage) .eq,
 body.mini:not(.face-vintage) #btnStop,
 body.mini:not(.face-vintage) #btnEq,
+body.mini:not(.face-vintage) .memory,
 body.mini:not(.face-vintage) .vol .lbl{ display:none }
 /* Face padding, brand-row spacing and the screws themselves are untouched —
    they keep the exact proportions of the full faceplate. Only #btnPower

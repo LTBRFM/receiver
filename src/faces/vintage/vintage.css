@@ -55,6 +55,9 @@
   white-space:nowrap;
 }
 .vbrand .vname i{ font-style:normal; color:#8f2f1d }
+/* The wordmark links out to ltbr.fm: hug the letters, so only they are the
+   link, not the whole width of the brand column. */
+.vbrand .vname{ align-self:flex-start }
 .vbrand .vname.clickable{ cursor:pointer }
 .vbrand .vname.clickable:hover{ color:#8f2f1d }
 .vbrand .vname.clickable:focus-visible{ outline:2px solid #8f2f1d; outline-offset:3px; border-radius:2px }

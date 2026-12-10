@@ -80,9 +80,59 @@ export interface SyncInfo {
   reconnects: number;
 }
 
-export const DEFAULT_URL = "https://stream.ltbr.fm/live";
+// ---- stations ------------------------------------------------------------------
+//
+// Two stations, each on a pair of mounts: the full programme, and the same
+// programme without the presenters (LTBR·FM's DJs, Ambient's guides). The
+// NO DJ key picks within the pair, the same way on either station, so the
+// engine's seamless DJ / no-DJ switch works unchanged on both. Changing
+// station is a fresh session on the other station's mount.
+
+export type StationId = "ltbr" | "ambient";
+
+export interface StationDef {
+  id: StationId;
+  /** Display name until the station's own ICY payload names itself. */
+  name: string;
+  /** Short label for a memory key or a dial print. */
+  label: string;
+  url: string;
+  nodjUrl: string;
+}
+
+export const STATIONS: Record<StationId, StationDef> = {
+  ltbr: {
+    id: "ltbr",
+    name: "LONDON TOWER BLOCK RADIO",
+    label: "LTBR.FM",
+    url: "https://stream.ltbr.fm/live",
+    nodjUrl: "https://stream.ltbr.fm/live-nodj",
+  },
+  ambient: {
+    id: "ambient",
+    name: "LTBR AMBIENT",
+    label: "AMBIENT",
+    url: "https://stream.ltbr.fm/ambient",
+    nodjUrl: "https://stream.ltbr.fm/ambient-nodj",
+  },
+};
+
+/** Memory order on the digital faces: key 1, key 2, … */
+export const STATION_ORDER: StationId[] = ["ltbr", "ambient"];
+
+export const DEFAULT_URL = STATIONS.ltbr.url;
 /** The same programme without the presenters — jingles and music only. */
-export const NODJ_URL = "https://stream.ltbr.fm/live-nodj";
+export const NODJ_URL = STATIONS.ltbr.nodjUrl;
+
+/** Which station a mount belongs to, and whether it is the no-DJ one. */
+function mountOf(url: string): { station: StationId; noDj: boolean } | null {
+  for (const id of STATION_ORDER) {
+    const st = STATIONS[id];
+    if (url === st.url) return { station: id, noDj: false };
+    if (url === st.nodjUrl) return { station: id, noDj: true };
+  }
+  return null;
+}
 
 /** A classified failure: `code` picks a short indicator text, `message` is
  *  the full story for a tooltip. Codes come from the engine: device, connect,
@@ -120,6 +170,7 @@ type MetaCb = (m: Metadata) => void;
 type SyncCb = (s: SyncInfo) => void;
 type NoDjCb = (on: boolean, switching: boolean) => void;
 type SourceCb = (s: SourceInfo) => void;
+type StationCb = (id: StationId) => void;
 
 const stateCbs: StateCb[] = [];
 const titleCbs: TitleCb[] = [];
@@ -130,6 +181,7 @@ const metaCbs: MetaCb[] = [];
 const syncCbs: SyncCb[] = [];
 const noDjCbs: NoDjCb[] = [];
 const sourceCbs: SourceCb[] = [];
+const stationCbs: StationCb[] = [];
 
 let engineState: EngineState = "standby";
 let nowPlaying = "";
@@ -153,6 +205,7 @@ export function onMetadata(cb: MetaCb) { metaCbs.push(cb); }
 export function onSync(cb: SyncCb) { syncCbs.push(cb); }
 export function onNoDjChange(cb: NoDjCb) { noDjCbs.push(cb); }
 export function onSource(cb: SourceCb) { sourceCbs.push(cb); }
+export function onStationChange(cb: StationCb) { stationCbs.push(cb); }
 
 export function getState(): EngineState { return engineState; }
 export function getNowPlaying(): string { return nowPlaying; }
@@ -191,9 +244,10 @@ function notifyNoDj() {
 export function getNoDj(): boolean { return noDj; }
 export function isSwitching(): boolean { return switching; }
 
-/** The mount the listener has asked for. */
+/** The mount the listener has asked for: the chosen station, DJ or not. */
 export function currentUrl(): string {
-  return noDj ? NODJ_URL : DEFAULT_URL;
+  const st = STATIONS[stationId];
+  return noDj ? st.nodjUrl : st.url;
 }
 
 export function setNoDj(on: boolean) {
@@ -209,6 +263,62 @@ export function setNoDj(on: boolean) {
     cmd("switch", { url: currentUrl() });
   }
   notifyNoDj();
+}
+
+// ---- station choice ------------------------------------------------------------
+//
+// One preference shared by every face, like NO DJ. Off air it only decides
+// what Play opens; on air it retunes: a fresh session on the other station's
+// mount (two different programmes have nothing to align, so there is no
+// seamless crossfade here — the display reads TUNING for a moment, like a
+// real set changing preset). The NO DJ choice carries across.
+
+const STATION_KEY = "ltbrfm.station";
+let stationId: StationId = savedStation();
+
+function savedStation(): StationId {
+  try {
+    const v = localStorage.getItem(STATION_KEY);
+    if (v && v in STATIONS) return v as StationId;
+  } catch {
+    /* private mode */
+  }
+  return "ltbr";
+}
+
+function rememberStation(id: StationId) {
+  try {
+    localStorage.setItem(STATION_KEY, id);
+  } catch {
+    /* private mode — the choice just won't persist */
+  }
+}
+
+/** Forget everything the previous station told us, so no face shows its
+ *  name or track while the new one is still tuning in. */
+function clearStationInfo() {
+  nowPlaying = "";
+  metadata = null;
+  station = null;
+  anchor = null;
+  bitrateKbps = 0;
+}
+
+export function getStationId(): StationId { return stationId; }
+export function getStationDef(): StationDef { return STATIONS[stationId]; }
+
+export function setStation(id: StationId) {
+  if (id === stationId || !(id in STATIONS)) return;
+  stationId = id;
+  rememberStation(id);
+  clearStationInfo();
+  for (const cb of stationCbs) cb(id);
+  if (engineState === "live" || engineState === "tuning" || engineState === "error") {
+    // A switch that was mid-flight belonged to the old station.
+    switching = false;
+    notifyNoDj();
+    play();
+  }
 }
 
 /** Where the listener is on the station's timeline, interpolated forward from
@@ -307,13 +417,17 @@ export function initPlayer() {
 
   listen<SourceInfo>("source", (e) => {
     const s = e.payload;
+    // A mount of the other station is a stale event from the session that
+    // a station change just replaced.
+    const m = mountOf(s.url);
+    if (m && m.station !== stationId) return;
     if (s.sampleRate) sampleRate = s.sampleRate;
     if (s.phase === "switching") {
       switching = true;
     } else {
       switching = false;
       // The engine says what is actually on air; follow it.
-      const on = s.url === NODJ_URL;
+      const on = m ? m.noDj : noDj;
       if (on !== noDj) {
         noDj = on;
         try {

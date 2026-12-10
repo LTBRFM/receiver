@@ -55,9 +55,19 @@ desktop counterpart, downloadable from the same page.
   bar; and **Mini**, a compact strip about a quarter of the footprint that
   keeps playing while the chrome tucks away. The choice is remembered.
 
-Streams: `https://stream.ltbr.fm/live` (with DJ) and
-`https://stream.ltbr.fm/live-nodj` (without) — the **NO DJ** key picks
-between them, and the choice is remembered.
+- **Two stations.** LTBR·FM and **LTBR Ambient**. The receiver and Amp
+  faces have a key per station (keys 1 / 2 on the receiver); on the vintage
+  face Ambient is printed on the dial at 97.5, before LTBR·FM at 101.5, so
+  you tune through it on the way up. Off air a station key only picks what
+  Play opens; on air it retunes. NO DJ works the same on both, and both
+  choices are remembered.
+
+Streams — the **NO DJ** key picks the second of each pair:
+
+| Station | With DJ / guide | Without |
+|---|---|---|
+| LTBR·FM | `https://stream.ltbr.fm/live` | `https://stream.ltbr.fm/live-nodj` |
+| LTBR Ambient | `https://stream.ltbr.fm/ambient` | `https://stream.ltbr.fm/ambient-nodj` |
 
 ## Architecture
 

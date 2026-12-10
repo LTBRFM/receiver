@@ -20,7 +20,11 @@ function hostOf(u: string): string {
   }
 }
 
-export const STATION_FALLBACK = "LONDON TOWER BLOCK RADIO";
+/** The chosen station's own name, for when nothing has told us better. */
+export function stationFallback(): string {
+  return player.getStationDef().name;
+}
+
 const FLASH_MS = 3000;
 
 /** A fault code as a couple of dot-matrix words. */
@@ -53,7 +57,7 @@ export function activeFlash(): string | null {
 }
 
 export function stationName(): string {
-  return player.getStation()?.name || STATION_FALLBACK;
+  return player.getStation()?.name || stationFallback();
 }
 
 /** "ARTIST - TITLE", falling back to whichever half exists. */

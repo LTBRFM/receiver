@@ -3,15 +3,16 @@
 //
 // Interaction model: the big knurled knob sweeps a needle across a backlit
 // dial. Off-carrier you hear shaped inter-station static (Web Audio, local);
-// as the needle nears LTBR·FM's printed frequency the engine stream is
-// started and crossfaded in — engine volume scales with signal strength,
-// static with its complement — exactly like pulling a real station out of
-// the noise. Powering on always starts off-station.
+// as the needle nears a station's printed frequency (Ambient first, then
+// LTBR·FM further up) that station's stream is started and crossfaded in —
+// engine volume scales with signal strength, static with its complement —
+// exactly like pulling a real station out of the noise. Powering on always
+// starts off-station.
 // ---------------------------------------------------------------------------
 
 import * as player from "../../player.ts";
 import { onFaceChange } from "../../faces.ts";
-import { Dial, F_MIN, F_MAX, STATION_FREQ } from "./dial.ts";
+import { Dial, F_MIN, F_MAX, DIAL_STATIONS } from "./dial.ts";
 import { VUMeter } from "./vu.ts";
 import { StaticNoise } from "./noise.ts";
 
@@ -20,8 +21,17 @@ const SIG_WIDTH = 0.28; // MHz — gaussian width of the carrier lobe
 const CAPTURE = 0.5; // MHz — start the stream inside this window
 const RELEASE = 0.65; // MHz — stop it again outside this (hysteresis)
 
+/** The station nearest the needle, and how far off it is (MHz). */
+function nearest(f: number) {
+  let best = DIAL_STATIONS[0];
+  for (const st of DIAL_STATIONS) {
+    if (Math.abs(f - st.freq) < Math.abs(f - best.freq)) best = st;
+  }
+  return { station: best, df: Math.abs(f - best.freq) };
+}
+
 function signalAt(f: number): number {
-  const d = (f - STATION_FREQ) / SIG_WIDTH;
+  const d = nearest(f).df / SIG_WIDTH;
   return Math.exp(-d * d);
 }
 
@@ -133,7 +143,8 @@ let needleFreq = OFF_STATION_FREQ; // spring-follows tunedFreq
 let needleVel = 0;
 let lamp = 0; // backlight ramp 0..1
 let liveRamp = 0; // 0 = no programme audio yet, 1 = stream is up
-let stationHeld = false; // stream session requested (capture hysteresis)
+/** The station whose stream session is requested (capture hysteresis). */
+let held: (typeof DIAL_STATIONS)[number] | null = null;
 let retryAt = 0; // watchdog for engine errors while on-station
 
 let lastBars: number[] = [];
@@ -151,13 +162,14 @@ let volKnob: { set(v: number): void; get(): number };
 
 function applyTuning() {
   if (!active || !powered) return;
-  const df = Math.abs(needleFreq - STATION_FREQ);
+  const near = nearest(needleFreq);
 
-  if (!stationHeld && df < CAPTURE) {
-    stationHeld = true;
+  if (!held && near.df < CAPTURE) {
+    held = near.station;
+    player.setStation(held.id); // engine is stopped here, so this only picks the mount
     player.play();
-  } else if (stationHeld && df > RELEASE) {
-    stationHeld = false;
+  } else if (held && Math.abs(needleFreq - held.freq) > RELEASE) {
+    held = null;
     player.stop();
   }
   player.setSignalFactor(signalAt(needleFreq));
@@ -171,11 +183,11 @@ function setPowered(on: boolean) {
   syncLamps();
   if (on) {
     noise.start();
-    // NB: stationHeld is left as-is — activate() pre-holds it when a stream
+    // NB: held is left as-is — activate() pre-holds it when a stream
     // is already live, so we never restart a running session here.
     applyTuning();
   } else {
-    stationHeld = false;
+    held = null;
     player.stop();
     player.setSignalFactor(1);
     noise.setLevel(0);
@@ -213,7 +225,7 @@ function frame(t: number) {
 
   // engine error watchdog: if the needle is on-station but the engine
   // faulted, retry every few seconds — a real set would keep hissing too
-  if (powered && stationHeld && player.getState() === "error") {
+  if (powered && held && player.getState() === "error") {
     if (retryAt === 0) retryAt = t + 3000;
     else if (t > retryAt) { retryAt = 0; player.play(); }
   } else {
