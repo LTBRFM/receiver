@@ -75,27 +75,35 @@ const PRIME_PULLS: usize = 24;
 /// for the estimate to reach the audio being heard.
 const PRIME_DRAIN_ABOVE: usize = 192 * 1024;
 /// Audio the playing deck is decoded ahead of itself and matched against the
-/// incoming deck. Two seconds of programme is far more than enough for an
-/// unambiguous correlation peak between two encoders of the same source.
-const REF_S: f64 = 2.0;
-/// Half-width of the search around the byte-depth estimate. The estimate was
-/// measured at ~70 ms off against the real mounts; this is a wide margin.
-const WINDOW_S: f64 = 1.0;
+/// incoming deck. Shorter is risky: drums repeat, and under a presenter's
+/// voice 1.5 s could match one beat away and look certain.
+const REF_S: f64 = 2.5;
+/// Half-width of the search around the byte-depth estimate, which is within
+/// ~70 ms of the truth on the real mounts. Kept under a beat or so for the
+/// same reason as [`REF_S`].
+const WINDOW_S: f64 = 0.45;
 /// The estimate must sit at least this far into the incoming burst before the
 /// search runs, so the whole window is real audio and not the pre-burst void.
 const LEAD_S: f64 = 0.5;
 /// Crossfade length. Linear, because the two streams are the *same* programme
 /// sample-aligned — a constant-power curve would bump the level mid-fade.
 const FADE_S: f64 = 0.5;
-/// Below this normalised correlation the fine alignment is not trusted and
-/// the byte-depth estimate is used as-is. Still a crossfade, never a gap.
-const MIN_CONFIDENCE: f32 = 0.5;
-/// A weak match usually means the presenter is talking — voice on one mount,
-/// music only on the other — so the search is repeated this many times, this
-/// far apart, before the byte estimate is accepted. Long enough for a link to
-/// end, short enough that the voice still goes away promptly.
-const ALIGN_RETRIES: u32 = 2;
-const ALIGN_RETRY_GAP_MS: u64 = 1_500;
+/// How far the best place must stand out from all the others (see
+/// [`align::locate`]) to be trusted; below it the byte-depth estimate is used
+/// as-is. Still a crossfade, never a gap. On recordings of the real mounts
+/// the right place scored 11 to 110 nearly always, a wrong one never above 8.
+const MIN_SCORE: f32 = 9.0;
+/// An unsure match (silence, or the mounts playing different music for a
+/// moment) is searched again with fresher audio this many times, this far
+/// apart, before the byte estimate is accepted.
+const ALIGN_RETRIES: u32 = 4;
+const ALIGN_RETRY_GAP_MS: u64 = 500;
+/// The incoming mount's opening burst counts as over once it has gained no
+/// more than [`BURST_SLACK`] bytes on the playing one for this long. Until
+/// then it has not reached the live edge and the estimate is seconds out.
+const BURST_SETTLE_MS: u64 = 200;
+/// Icecast sends the mounts in blocks of 1400 bytes, out of step.
+const BURST_SLACK: i64 = 1_700;
 /// Give up on a switch whose connection never delivers.
 const LINK_TIMEOUT_MS: u64 = 15_000;
 /// Give up on a switch that never reaches alignment. Sized past the drift
@@ -1016,8 +1024,32 @@ struct Alignment {
     anchor: u64,
     /// Whether the fine search was trusted, or `at` is the byte estimate.
     fine: bool,
-    /// Peak normalised correlation the search found (diagnostics).
+    /// How far the match stood out, see [`align::locate`] (diagnostics).
     confidence: f32,
+}
+
+/// Watches the incoming mount catch up with the live edge on connect.
+#[derive(Clone, Copy)]
+struct Burst {
+    /// Most bytes received beyond the playing mount's so far.
+    most: i64,
+    since: u64,
+}
+
+impl Burst {
+    fn new(now: u64) -> Self {
+        Burst { most: i64::MIN / 2, since: now }
+    }
+
+    /// Feed the byte totals of both mounts; true once the burst is over.
+    fn settled(&mut self, incoming: u64, playing: u64, now: u64) -> bool {
+        let lead = incoming as i64 - playing as i64;
+        if lead > self.most + BURST_SLACK {
+            self.most = lead;
+            self.since = now;
+        }
+        now.saturating_sub(self.since) >= BURST_SETTLE_MS
+    }
 }
 
 enum Incoming {
@@ -1029,6 +1061,7 @@ enum Incoming {
         since: u64,
         retries: u32,
         not_before: u64,
+        burst: Burst,
     },
     /// Correlation running on a helper thread.
     Aligning {
@@ -1036,6 +1069,7 @@ enum Incoming {
         rx: Receiver<Alignment>,
         since: u64,
         retries: u32,
+        burst: Burst,
     },
     /// Positioned; crossfading over `total` frames.
     Fading {
@@ -1106,6 +1140,7 @@ fn advance_switch(
                         since: now,
                         retries: 0,
                         not_before: 0,
+                        burst: Burst::new(now),
                     }),
                     Err((f, link)) => {
                         link.shutdown();
@@ -1136,6 +1171,7 @@ fn advance_switch(
             since,
             retries,
             not_before,
+            mut burst,
         } => {
             if deck.rate != a.rate {
                 let url = deck.url().to_string();
@@ -1147,6 +1183,7 @@ fn advance_switch(
             let window = (WINDOW_S * rate) as i64;
             let lead = (LEAD_S * rate) as i64;
 
+            let settled = burst.settled(deck.pipe().written(), a.pipe().written(), now);
             let coarse = coarse_estimate(a, &deck);
             // The window must end inside what the incoming deck has decoded.
             let needed = (coarse + window + ref_frames as i64 + CHUNK as i64).max(0) as u64;
@@ -1189,18 +1226,19 @@ fn advance_switch(
             let b_ready = deck.decoded_frames >= needed;
             let timed_out = now.saturating_sub(since) > PRIME_TIMEOUT_MS;
 
-            if (coarse >= lead && a_ready && b_ready && now >= not_before) || timed_out {
+            if (settled && coarse >= lead && a_ready && b_ready && now >= not_before) || timed_out {
                 let anchor = a.played_frames;
                 let reference = a.mono_range(anchor, anchor + ref_frames);
                 let lo = (coarse - window).max(deck.played_frames as i64) as u64;
                 let hi = (coarse + window + ref_frames as i64).max(lo as i64) as u64;
                 let hay = deck.mono_range(lo, hi);
-                let rx = spawn_align(reference, hay, lo, coarse, anchor);
+                let rx = spawn_align(reference, hay, a.rate, lo, coarse, anchor);
                 return Step::Continue(Incoming::Aligning {
                     deck,
                     rx,
                     since,
                     retries,
+                    burst,
                 });
             }
             Step::Continue(Incoming::Priming {
@@ -1208,6 +1246,7 @@ fn advance_switch(
                 since,
                 retries,
                 not_before,
+                burst,
             })
         }
 
@@ -1216,18 +1255,20 @@ fn advance_switch(
             rx,
             since,
             retries,
+            burst,
         } => match rx.try_recv() {
             Ok(al) if !al.fine
                 && retries < ALIGN_RETRIES
                 && now.saturating_sub(since) <= PRIME_TIMEOUT_MS =>
             {
-                // Probably a voice link on one mount only; try again shortly
+                // Silence, or not the same music just now; try again shortly
                 // with fresher audio rather than settle for the estimate.
                 Step::Continue(Incoming::Priming {
                     deck,
                     since,
                     retries: retries + 1,
                     not_before: now + ALIGN_RETRY_GAP_MS,
+                    burst,
                 })
             }
             Ok(al) => {
@@ -1263,6 +1304,7 @@ fn advance_switch(
                 rx,
                 since,
                 retries,
+                burst,
             }),
             Err(TryRecvError::Disconnected) => {
                 deck.shutdown();
@@ -1327,6 +1369,7 @@ fn fault_of(end: DeckEnd, clean_eof: &str) -> Fault {
 fn spawn_align(
     reference: Vec<f32>,
     hay: Vec<f32>,
+    rate: u32,
     lo: u64,
     coarse: i64,
     anchor: u64,
@@ -1335,7 +1378,7 @@ fn spawn_align(
     let _ = thread::Builder::new()
         .name("ltbr-align".into())
         .spawn(move || {
-            let found = align::locate(&reference, &hay);
+            let found = align::locate(&reference, &hay, rate);
             #[cfg(test)]
             eprintln!(
                 "align: ref {} frames @A{anchor}, hay {} frames @B{lo}, coarse B{coarse} -> {:?}",
@@ -1344,17 +1387,17 @@ fn spawn_align(
                 found
             );
             let result = match found {
-                Some((idx, ncc)) if ncc >= MIN_CONFIDENCE => Alignment {
+                Some((idx, score)) if score >= MIN_SCORE => Alignment {
                     at: lo as i64 + idx as i64,
                     anchor,
                     fine: true,
-                    confidence: ncc,
+                    confidence: score,
                 },
                 other => Alignment {
                     at: coarse.max(lo as i64),
                     anchor,
                     fine: false,
-                    confidence: other.map_or(0.0, |(_, ncc)| ncc),
+                    confidence: other.map_or(0.0, |(_, score)| score),
                 },
             };
             let _ = tx.send(result);
@@ -1593,94 +1636,96 @@ fn swap_in(
 
 // ---- audio alignment ------------------------------------------------------------
 
-/// Locating one stream inside another by normalised cross-correlation.
+/// Locating one stream inside another by phase correlation (GCC-PHAT).
 ///
-/// Both mounts are the same programme through two encoders, so the match is
-/// strong (measured ~0.99 at full rate against the real streams). A coarse
-/// pass on 8x-decimated audio finds the neighbourhood; a full-rate pass over
-/// a few samples either side pins it down.
+/// Both mounts are the same programme through two encoders, but one of them
+/// may have a presenter talking over it, louder than the music. That hides
+/// the match from a plain correlation (it found nothing in 6 of 10 tries
+/// during real links). Here every frequency counts the same and only its
+/// phase is compared, so a voice spoils the few it uses and the rest agree.
+/// A coarse pass on 4x-decimated audio finds the place; a full-rate pass over
+/// the samples around it pins it down.
 pub mod align {
-    const DECIMATE: usize = 8;
-    const REFINE: isize = 12;
+    use rustfft::{num_complex::Complex, FftPlanner};
 
-    fn decimate(x: &[f32]) -> Vec<f32> {
-        x.chunks_exact(DECIMATE)
-            .map(|c| c.iter().sum::<f32>() / DECIMATE as f32)
-            .collect()
+    const DECIMATE: usize = 4;
+    /// Where the music is and MP3 keeps the phase.
+    const BAND_HZ: std::ops::Range<f32> = 80.0..4_500.0;
+
+    /// Share of the reference faded in, and out, before comparing.
+    const TAPER: f32 = 0.15;
+
+    /// Decimated, faded over `taper` samples at each end, padded to `pad`.
+    /// Without the fades the hard edges of the two cuts match each other, and
+    /// in smooth music (LTBR Ambient) they beat the real match one time in ten.
+    fn decimate(x: &[f32], taper: usize, pad: usize) -> Vec<Complex<f32>> {
+        let mut v: Vec<_> = x
+            .chunks_exact(DECIMATE)
+            .map(|c| Complex::new(c.iter().sum::<f32>(), 0.0))
+            .collect();
+        let taper = (taper / DECIMATE).min(v.len() / 2);
+        let last = v.len() - 1;
+        for i in 0..taper {
+            let g = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32 + 0.5) / taper as f32).cos();
+            v[i] *= g;
+            v[last - i] *= g;
+        }
+        v.resize(pad, Complex::default());
+        v
     }
 
-    /// Normalised correlation of `r` against `h[at..at+r.len()]`.
-    fn ncc(r: &[f32], h: &[f32], at: usize, e_ref: f64) -> f32 {
-        let seg = &h[at..at + r.len()];
-        let mut dot = 0.0f64;
-        let mut e = 0.0f64;
-        for (a, b) in r.iter().zip(seg) {
-            dot += (*a as f64) * (*b as f64);
-            e += (*b as f64) * (*b as f64);
-        }
-        if e < 1e-9 || e_ref < 1e-9 {
-            return 0.0;
-        }
-        (dot / (e * e_ref).sqrt()) as f32
-    }
-
-    /// Index into `hay` where `reference` begins, with the normalised
-    /// correlation there (1.0 = identical). `None` when `hay` is shorter than
-    /// `reference` or either is silent.
-    pub fn locate(reference: &[f32], hay: &[f32]) -> Option<(usize, f32)> {
+    /// Index into `hay` where `reference` begins, with how many times the
+    /// average (RMS) size of the result it stands out by. `None` when `hay`
+    /// is shorter than `reference` or either is silent.
+    pub fn locate(reference: &[f32], hay: &[f32], rate: u32) -> Option<(usize, f32)> {
         if reference.len() < DECIMATE * 4 || hay.len() < reference.len() {
             return None;
         }
-        let rd = decimate(reference);
-        let hd = decimate(hay);
-        if hd.len() < rd.len() {
+        let n = ((reference.len() + hay.len()) / DECIMATE).next_power_of_two();
+        let taper = (reference.len() as f32 * TAPER) as usize;
+        let mut a = decimate(reference, taper, n);
+        let mut b = decimate(hay, taper, n);
+        let mut planner = FftPlanner::new();
+        let forward = planner.plan_fft_forward(n);
+        forward.process(&mut a);
+        forward.process(&mut b);
+
+        let hz = rate as f32 / DECIMATE as f32 / n as f32;
+        for (i, (x, y)) in a.iter_mut().zip(&b).enumerate() {
+            let cross = x.conj() * y;
+            let size = cross.norm();
+            let keep = BAND_HZ.contains(&(i.min(n - i) as f32 * hz)) && size > 1e-9;
+            *x = if keep { cross / size } else { Complex::default() };
+        }
+        planner.plan_fft_inverse(n).process(&mut a);
+
+        let places = &a[..=(hay.len() - reference.len()) / DECIMATE];
+        let rms = (places.iter().map(|v| v.re * v.re).sum::<f32>() / places.len() as f32).sqrt();
+        if rms <= 0.0 {
             return None;
         }
+        let (coarse, peak) = places
+            .iter()
+            .map(|v| v.re)
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(&y.1))?;
 
-        let e_ref: f64 = rd.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-        if e_ref < 1e-9 {
-            return None;
-        }
-        // Running window energy over the haystack via a prefix sum.
-        let mut prefix = vec![0.0f64; hd.len() + 1];
-        for (i, v) in hd.iter().enumerate() {
-            prefix[i + 1] = prefix[i] + (*v as f64) * (*v as f64);
-        }
-
-        let mut best = (0usize, f32::MIN);
-        for lag in 0..=(hd.len() - rd.len()) {
-            let e = prefix[lag + rd.len()] - prefix[lag];
-            if e < 1e-9 {
-                continue;
-            }
-            let mut dot = 0.0f64;
-            for (a, b) in rd.iter().zip(&hd[lag..]) {
-                dot += (*a as f64) * (*b as f64);
-            }
-            let v = (dot / (e * e_ref).sqrt()) as f32;
-            if v > best.1 {
-                best = (lag, v);
-            }
-        }
-        if best.1 == f32::MIN {
-            return None;
-        }
-
-        // Full-rate refinement around the decimated peak.
-        let e_full: f64 = reference.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-        let centre = (best.0 * DECIMATE) as isize;
-        let max_at = (hay.len() - reference.len()) as isize;
-        let mut fine = (centre.clamp(0, max_at) as usize, f32::MIN);
-        for j in (centre - REFINE)..=(centre + REFINE) {
-            if j < 0 || j > max_at {
-                continue;
-            }
-            let v = ncc(reference, hay, j as usize, e_full);
-            if v > fine.1 {
-                fine = (j as usize, v);
-            }
-        }
-        Some(fine)
+        // Exactly: the best sample nearby, compared on the treble (sample to
+        // sample differences), which is the most precise.
+        let max_at = hay.len() - reference.len();
+        let lo = (coarse.saturating_sub(2) * DECIMATE).min(max_at);
+        let hi = ((coarse + 2) * DECIMATE).min(max_at);
+        let fit = |at: usize| -> f64 {
+            reference
+                .windows(2)
+                .zip(hay[at..].windows(2))
+                .map(|(r, h)| ((r[1] - r[0]) * (h[1] - h[0])) as f64)
+                .sum()
+        };
+        let (at, _) = (lo..=hi)
+            .map(|at| (at, fit(at)))
+            .max_by(|x, y| x.1.total_cmp(&y.1))?;
+        Some((at, peak / rms))
     }
 }
 
@@ -1906,28 +1951,87 @@ mod tests {
             .enumerate()
             .map(|(i, v)| v * 0.97 + 0.01 * ((i * 7919) % 13) as f32 / 13.0)
             .collect();
-        let (at, ncc) = align::locate(&reference, &hay).expect("should locate");
+        let (at, score) = align::locate(&reference, &hay, 44_100).expect("should locate");
         assert_eq!(at, offset - 44_100, "sample-exact alignment expected");
-        assert!(ncc > 0.9, "weak correlation {ncc}");
+        assert!(score > MIN_SCORE, "weak match {score}");
+    }
+
+    /// The case NO DJ exists for: a presenter over the music on one mount.
+    #[test]
+    fn align_works_under_a_loud_voice() {
+        let src = programme(44_100 * 5, 7, 220.0);
+        let offset = 44_100 + 9_001;
+        let voice = |i: usize| {
+            let t = i as f32 / 44_100.0;
+            (1..12)
+                .map(|h| (2.0 * std::f32::consts::PI * 130.0 * h as f32 * t).sin() / h as f32)
+                .sum::<f32>()
+        };
+        let reference: Vec<f32> = src[offset..offset + 44_100 * 5 / 2]
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v * 0.4 + voice(i))
+            .collect();
+        let hay = &src[44_100..44_100 * 9 / 2];
+        let (at, score) = align::locate(&reference, hay, 44_100).expect("should locate");
+        assert_eq!(at, offset - 44_100);
+        assert!(score > MIN_SCORE, "weak match {score}");
+    }
+
+    /// Smooth, slow music, as on LTBR Ambient: the edges of the two cuts must
+    /// not be taken for the match.
+    #[test]
+    fn align_ignores_the_edges_of_the_cuts() {
+        let src: Vec<f32> = (0..44_100 * 5)
+            .map(|i| {
+                let t = i as f32 / 44_100.0;
+                [(110.0, 0.31), (164.8, 0.47), (220.4, 0.23), (329.1, 0.61)]
+                    .iter()
+                    .map(|(f, w)| {
+                        let sway = 1.0 + 0.5 * (2.0 * std::f32::consts::PI * w * t).sin();
+                        0.2 * sway * (2.0 * std::f32::consts::PI * f * t + 4.0 * (w * 3.0 * t).sin()).sin()
+                    })
+                    .sum()
+            })
+            .collect();
+        let (offset, len) = (30_011, 44_100 * 5 / 2);
+        let hay = &src[10_000..10_000 + len + 39_690];
+        let (at, _) = align::locate(&src[offset..offset + len], hay, 44_100).expect("should locate");
+        assert_eq!(at, offset - 10_000);
+    }
+
+    #[test]
+    fn burst_is_over_when_the_lead_stops_growing() {
+        let mut b = Burst::new(0);
+        // 128 kB in half a second, while the playing mount gets 16 kB/s.
+        for ms in (0..500u64).step_by(20) {
+            assert!(!b.settled(ms * 256, ms * 16, ms), "settled at {ms} ms");
+        }
+        let done = |ms: u64, block: u64| 128_000 + (ms - 500) * 16 / 1400 * 1400 + block;
+        assert!(!b.settled(done(520, 0), 8_320, 520));
+        assert!(b.settled(done(740, 0), 740 * 16, 740));
     }
 
     #[test]
     fn align_rejects_unrelated_audio() {
         let reference = programme(44_100, 3, 220.0);
         let hay = programme(44_100 * 2, 99, 587.0);
-        let (_, ncc) = align::locate(&reference, &hay).expect("should still search");
-        assert!(ncc < MIN_CONFIDENCE, "unrelated audio scored {ncc}");
+        let (_, score) = align::locate(&reference, &hay, 44_100).expect("should still search");
+        assert!(score < MIN_SCORE, "unrelated audio scored {score}");
     }
 
     /// Drive the real switch machinery against the station's two live mounts,
     /// with no sound card: chunks are paced by sleeping. Prints the alignment
     /// it found and how closely the two decks agree at the first fade step.
-    /// Needs the network, so it is opt-in: `cargo test -- --ignored switch_live`.
+    /// Needs the network, so it is opt-in: `cargo test -- --ignored switch_live`
+    /// (`LTBR_MOUNT=ambient` for the other station). While the presenter talks
+    /// the residual check fails by nature; read `fine` instead.
     #[test]
     #[ignore]
     fn switch_live_mounts_align() {
-        let a_url = "https://stream.ltbr.fm/live";
-        let b_url = "https://stream.ltbr.fm/live-nodj";
+        let mount = std::env::var("LTBR_MOUNT").unwrap_or("live".into());
+        let a_url = &format!("https://stream.ltbr.fm/{mount}");
+        let b_url = &format!("https://stream.ltbr.fm/{mount}-nodj");
 
         let mut a = Deck::probe(Link::open(a_url)).map_err(|(f, _)| f.message).unwrap();
         let period = Duration::from_micros(1_000_000 * CHUNK as u64 / a.rate as u64);
@@ -1999,7 +2103,7 @@ mod tests {
     fn align_needs_a_haystack_at_least_as_long() {
         let reference = programme(44_100, 1, 220.0);
         let hay = programme(22_050, 1, 220.0);
-        assert!(align::locate(&reference, &hay).is_none());
+        assert!(align::locate(&reference, &hay, 44_100).is_none());
     }
 
     /// Feed `secs` of stereo audio at `level` through `d` in engine-sized

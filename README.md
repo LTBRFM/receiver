@@ -38,8 +38,9 @@ desktop counterpart, downloadable from the same page.
   station's two mounts — the full programme, or the same programme without
   the presenters — with no gap and no restart. The engine opens the other
   mount alongside the one playing, lines the two up to the sample by
-  cross-correlating their audio (the byte-depth estimate alone is only good
-  to a few tens of ms), and crossfades over half a second. If the other
+  comparing their audio (the byte-depth estimate alone is only good to a few
+  tens of ms), and crossfades over half a second. It works in the middle of a
+  presenter's sentence too. If the other
   mount cannot be reached, the one playing simply carries on.
 - **Resilient.** Automatic reconnection with backoff; a dropped network never
   crashes the app. Faults show as a few words on the dot-matrix display (or
@@ -79,7 +80,7 @@ Rust engine (background threads)
        └▶ rustfft ─▶ 20 log bars ─▶ UI event
   state machine: standby │ tuning │ live │ error  ─▶ UI event
   seamless switch: second deck ─▶ decode ahead ─▶ byte-depth estimate
-    ─▶ cross-correlate PCM (helper thread) ─▶ 0.5 s crossfade ─▶ "source" UI event
+    ─▶ phase-correlate PCM (helper thread) ─▶ 0.5 s crossfade ─▶ "source" UI event
   ICY StreamTitle + StreamUrl ─▶ decode ─▶ held until the audio it
     describes reaches the speakers ─▶ "nowplaying" / "metadata" UI events
        └▶ lag vs. the live edge ─▶ trim or resync ─▶ "sync" UI event
